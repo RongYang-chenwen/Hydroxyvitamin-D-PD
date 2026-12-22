@@ -1,0 +1,394 @@
+# ================================================================================
+# SUPPLEMENTARY CODE S1
+# R code for cohort construction, multiple imputation, overlap-weight balance
+# diagnostics, survey-weighted Cox models, and summary tables
+# ================================================================================
+#
+# MANUSCRIPT
+# 25-Hydroxyvitamin D and Mortality in Adults Taking Medications Commonly Prescribed
+# for Parkinson's Disease: An Exploratory NHANES Analysis
+#
+# HOW TO RUN
+# 1. Place the 65 public-use NHANES files listed in data_manifest.csv (provided alongside this code file) in a
+#    folder named "data" in the working directory.
+# 2. Run Part 1 first. It constructs the analysis cohorts and writes intermediate
+#    CSV files to the "results" folder.
+# 3. Run Part 2 next. It reads those intermediate files and performs multiple
+#    imputation, overlap-weight diagnostics, survey-weighted Cox models, and
+#    summary table generation.
+# 4. The two parts are presented sequentially below. They may be saved as two
+#    separate .R files (for example, part1.R and part2.R) or saved together as
+#    one .R file and sourced in order.
+# 5. Outputs are written to the "results" folder. Required software and package
+#    versions are listed at the beginning of each part.
+#
+# KEY OUTPUT FILES (written to "results")
+# - cohort_flow.csv: medication-identified, exclusion, and final cohort counts
+#   (Figure 1).
+# - model_results.csv: Cox model estimates, confidence intervals, n, and deaths
+#   (Tables 3 and 5).
+# - balance_summary.csv, overall_balance.csv, ess_summary.csv, cv_auc.csv,
+#   cv_auc_summary.csv, overlap_weighted_stats.csv: balance diagnostics,
+#   effective sample sizes, cross-validated AUC, and overlap-weighted group
+#   summaries (Table 2 and Supplementary Tables S3-S4).
+# - table1_baseline_by_vitd.csv and table4_medication_group.csv: unweighted
+#   baseline characteristics and mortality by exposure or medication-definition
+#   group (Tables 1 and 4).
+#
+# The file data_manifest.csv lists all 65 public-use files with CDC/FTP URLs,
+# byte counts, and SHA-256 hashes. It is provided alongside Supplementary_Code_S1.txt in the final submission folder.
+#
+# ================================================================================
+# PART 1. COHORT CONSTRUCTION
+# Source file name: Supplementary_Code_S1_01_build_cohort.R
+# ================================================================================
+
+# Supplementary Code S1 (part 1): reconstruct the NHANES 2001-2010 medication-defined cohorts.
+# Place the 65 public-use files listed in data_manifest.csv (provided alongside this code file) in a folder named 'data'
+# in the working directory; outputs are written to 'results/'.
+# R version 4.6.0; packages: foreign, readr, dplyr.
+
+suppressPackageStartupMessages({library(foreign); library(readr); library(dplyr)})
+dir <- 'data'
+out_dir <- 'results'
+dir.create(out_dir, showWarnings=FALSE, recursive=TRUE)
+cycles <- list(
+ B=list(year='2001',demo='DEMO_B.XPT',vid='VID_B.XPT',rx='RXQ_RX_B.XPT',mcq='MCQ_B.XPT',mort='NHANES_2001_2002_MORT_2019_PUBLIC.dat',bmx='BMX_B.xpt',paq='PAQ_B.xpt',paqiaf='PAQIAF_B.xpt',lab='L40_B.xpt',bpq='BPQ_B.xpt',diq='DIQ_B.xpt',dsq1='DSQ1_B.xpt',dsq2='DSQ2_B.xpt',ids=NA),
+ C=list(year='2003',demo='DEMO_C.XPT',vid='VID_C.XPT',rx='RXQ_RX_C.XPT',mcq='MCQ_C.XPT',mort='NHANES_2003_2004_MORT_2019_PUBLIC.dat',bmx='BMX_C.xpt',paq='PAQ_C.xpt',paqiaf='PAQIAF_C.xpt',lab='L40_C.xpt',bpq='BPQ_C.xpt',diq='DIQ_C.xpt',dsq1='DSQ1_C.xpt',dsq2='DSQ2_C.xpt',ids=NA),
+ D=list(year='2005',demo='DEMO_D.XPT',vid='VID_D.XPT',rx='RXQ_RX_D.XPT',mcq='MCQ_D.XPT',mort='NHANES_2005_2006_MORT_2019_PUBLIC.dat',bmx='BMX_D.xpt',paq='PAQ_D.xpt',paqiaf='PAQIAF_D.xpt',lab='BIOPRO_D.xpt',bpq='BPQ_D.xpt',diq='DIQ_D.xpt',dsq1='DSQ1_D.xpt',dsq2='DSQ2_D.xpt',ids=NA),
+ E=list(year='2007',demo='DEMO_E.XPT',vid='VID_E.XPT',rx='RXQ_RX_E.XPT',mcq='MCQ_E.XPT',mort='NHANES_2007_2008_MORT_2019_PUBLIC.dat',bmx='BMX_E.xpt',paq='PAQ_E.xpt',paqiaf=NA,lab='BIOPRO_E.xpt',bpq='BPQ_E.xpt',diq='DIQ_E.xpt',dsq1=NA,dsq2=NA,ids='DSQIDS_E.xpt',dsqtot='DSQTOT_E.xpt'),
+ F=list(year='2009',demo='DEMO_F.XPT',vid='VID_F.XPT',rx='RXQ_RX_F.XPT',mcq='MCQ_F.XPT',mort='NHANES_2009_2010_MORT_2019_PUBLIC.dat',bmx='BMX_F.xpt',paq='PAQ_F.xpt',paqiaf=NA,lab='BIOPRO_F.xpt',bpq='BPQ_F.xpt',diq='DIQ_F.xpt',dsq1=NA,dsq2=NA,ids='DSQIDS_F.xpt',dsqtot='DSQTOT_F.xpt')
+)
+# supplement db
+dspi<-read.xport(file.path(dir,'DSPI.xpt'))[,c('DSDPID','DSDSUPID')]
+dsii<-read.xport(file.path(dir,'DSII.xpt'))[,c('DSDPID','DSDINGR')]
+vd_ids<-unique(dsii$DSDPID[dsii$DSDINGR=='VITAMIN D'])
+vd_suppids<-unique(dspi$DSDSUPID[dspi$DSDPID %in% vd_ids])
+num<-function(x){x[!is.na(x)&x%in%c(7777,9999,77777,99999)]<-NA; x}
+drugpat <- 'LEVODOPA|BROMOCRIPTINE|PRAMIPEXOLE|ROPINIROLE|PERGOLIDE|ROTIGOTINE|SELEGILINE|RASAGILINE|ENTACAPONE|TOLCAPONE|APOMORPHINE'
+da_pat <- 'BROMOCRIPTINE|PRAMIPEXOLE|ROPINIROLE|PERGOLIDE|ROTIGOTINE|APOMORPHINE'; maob_pat <- 'SELEGILINE|RASAGILINE'; comt_pat <- 'ENTACAPONE|TOLCAPONE'
+outs<-list()
+for(nm in names(cycles)){
+ cfg<-cycles[[nm]]
+ demo<-read.xport(file.path(dir,cfg$demo))[,c('SEQN','RIDAGEYR','WTMEC2YR','SDMVPSU','SDMVSTRA','RIDEXMON','RIAGENDR','RIDRETH1','DMDEDUC2','INDFMPIR')]
+ names(demo)<-c('SEQN','age','wt_mec','psu','strata','season','sex','race','educ','pir')
+ vid<-read.xport(file.path(dir,cfg$vid)); vdcol<-if('LBDVIDMS'%in%names(vid))'LBDVIDMS' else 'LBXVIDMS'; vd<-vid[,c('SEQN',vdcol)]; names(vd)[2]<-'vitd'
+ bmx<-read.xport(file.path(dir,cfg$bmx))[,c('SEQN','BMXBMI')]; names(bmx)[2]<-'bmi'
+ # prescription meds
+ rx<-read.xport(file.path(dir,cfg$rx)); dcol<-if('RXD240B'%in%names(rx))'RXD240B' else 'RXDDRUG'; rx<-data.frame(SEQN=rx$SEQN,drug=as.character(rx[[dcol]]),code=as.character(rx$RXDDRGID),stringsAsFactors=FALSE)
+ mm<-rx[grepl(drugpat,rx$drug,ignore.case=TRUE),]
+ mm$levodopa<-grepl('LEVODOPA|CARBIDOPA',mm$drug,ignore.case=TRUE); mm$da<-grepl(da_pat,mm$drug,ignore.case=TRUE); mm$maob<-grepl(maob_pat,mm$drug,ignore.case=TRUE); mm$comt<-grepl(comt_pat,mm$drug,ignore.case=TRUE)
+ med<-mm%>%group_by(SEQN)%>%summarise(levodopa=any(levodopa),da=any(da),maob=any(maob),comt=any(comt),.groups='drop')%>%mutate(nclasses=levodopa+da+maob+comt,da_mono=da&!levodopa&!maob&!comt,highspec=levodopa|maob|comt|(nclasses>=2))
+ # cancer
+ mcq<-read.xport(file.path(dir,cfg$mcq)); cc<-c('SEQN',intersect(c('MCQ220','MCQ230A','MCQ230B','MCQ230C','MCQ230D','MCQ160B','MCQ160C','MCQ160F'),names(mcq))); mcq<-mcq[,cc]
+ mtypes<-as.matrix(mcq[,grep('MCQ230',names(mcq)),drop=FALSE]); mcq$non_nmsc<-mcq$MCQ220==1 & apply(mtypes,1,function(z) any(!is.na(z)&z!=32))
+ # comorbidities
+ bpq<-read.xport(file.path(dir,cfg$bpq)); if('BPQ020'%in%names(bpq)) bpq<-bpq[,c('SEQN','BPQ020')] else bpq<-data.frame(SEQN=bpq$SEQN,BPQ020=NA)
+ diq<-read.xport(file.path(dir,cfg$diq)); if('DIQ010'%in%names(diq)) diq<-diq[,c('SEQN','DIQ010')] else diq<-data.frame(SEQN=diq$SEQN,DIQ010=NA)
+ # creatinine
+ lab<-read.xport(file.path(dir,cfg$lab)); scrcol<-if('LBXSCR'%in%names(lab))'LBXSCR' else 'LBDSCR'; lab<-lab[,c('SEQN',scrcol)]; names(lab)[2]<-'scr'
+ # physical activity
+ paq<-read.xport(file.path(dir,cfg$paq))
+ if(nm %in% c('B','C','D')){
+   paqiaf<-read.xport(file.path(dir,cfg$paqiaf)); paqiaf$PADTIMES<-num(paqiaf$PADTIMES); paqiaf$PADDURAT<-num(paqiaf$PADDURAT)
+   pa<-paqiaf%>%group_by(SEQN)%>%summarise(pa=sum(PADTIMES*PADDURAT,na.rm=TRUE)/4.345,.groups='drop')
+ } else {
+   pa<-data.frame(SEQN=paq$SEQN,pa=ifelse(paq$PAQ605==1,num(paq$PAQ610)*num(paq$PAD615),ifelse(paq$PAQ605==2,0,NA))+
+                   ifelse(paq$PAQ620==1,num(paq$PAQ625)*num(paq$PAD630),ifelse(paq$PAQ620==2,0,NA))+
+                   ifelse(paq$PAQ635==1,num(paq$PAQ640)*num(paq$PAD645),ifelse(paq$PAQ635==2,0,NA))+
+                   ifelse(paq$PAQ650==1,num(paq$PAQ655)*num(paq$PAD660),ifelse(paq$PAQ650==2,0,NA))+
+                   ifelse(paq$PAQ665==1,num(paq$PAQ670)*num(paq$PAD675),ifelse(paq$PAQ665==2,0,NA)))
+ }
+ # supplement use
+ if(nm %in% c('B','C','D')){
+   ds1<-read.xport(file.path(dir,cfg$dsq1)); ds2<-read.xport(file.path(dir,cfg$dsq2)); vf<-ds2%>%group_by(SEQN)%>%summarise(vd_any=any(DSDSUPID %in% vd_suppids),.groups='drop'); supp<-ds1[,c('SEQN','DSD010')]%>%left_join(vf,by='SEQN'); supp$vdsupp<-ifelse(supp$DSD010==1,ifelse(is.na(supp$vd_any),FALSE,supp$vd_any),ifelse(supp$DSD010==2,FALSE,NA))
+ } else {
+   dsq<-read.xport(file.path(dir,cfg$dsqtot)); ids<-read.xport(file.path(dir,cfg$ids)); vf<-ids%>%group_by(SEQN)%>%summarise(vd_any=any(DSDSUPID %in% vd_suppids),.groups='drop'); supp<-dsq[,c('SEQN','DSD010','DSQTVD')]%>%left_join(vf,by='SEQN'); supp$vdsupp<-ifelse(supp$DSD010==1,(ifelse(is.na(supp$vd_any),FALSE,supp$vd_any)|(!is.na(supp$DSQTVD)&supp$DSQTVD>0)),ifelse(supp$DSD010==2,FALSE,NA))
+ }
+ # mortality
+ mort<-read_fwf(file.path(dir,cfg$mort),col_types='iiiiiiii',fwf_cols(seqn=c(1,6),eligstat=c(15,15),mortstat=c(16,16),ucod_leading=c(17,19),diabetes=c(20,20),hyperten=c(21,21),permth_int=c(43,45),permth_exm=c(46,48)),na=c('','.'))
+ mort<-mort[,c('seqn','eligstat','mortstat','permth_int','permth_exm')]; names(mort)[1]<-'SEQN'
+ x<-demo%>%left_join(vd,by='SEQN')%>%left_join(bmx,by='SEQN')%>%left_join(med,by='SEQN')%>%left_join(mcq,by='SEQN')%>%left_join(bpq,by='SEQN')%>%left_join(diq,by='SEQN')%>%left_join(lab,by='SEQN')%>%left_join(pa,by='SEQN')%>%left_join(supp[,c('SEQN','vdsupp')],by='SEQN')%>%left_join(mort,by='SEQN')%>%mutate(cycle=nm)
+ outs[[nm]]<-x
+}
+all<-bind_rows(outs); all<-all%>%mutate(pa=ifelse(cycle %in% c('B','C','D') & is.na(pa),0,pa))
+# eGFR CKD-EPI 2021
+ckd21<-function(scr,age,sex){k<-ifelse(sex==2,0.7,0.9); a<-ifelse(sex==2,-0.241,-0.302); 142*pmin(scr/k,1)^a*pmax(scr/k,1)^-1.200*0.9938^age*ifelse(sex==2,1.012,1)}
+all<-all%>%mutate(egfr=ckd21(scr,age,sex),hypertension=BPQ020==1,diabetes=DIQ010==1,chd=MCQ160C==1,stroke=MCQ160F==1,hf=MCQ160B==1,w10=wt_mec/5)
+# vitamin categories
+all<-all%>%mutate(vitd_cat=cut(vitd,c(-Inf,50,75,Inf),labels=c('Deficient','Insufficient','Sufficient'),right=FALSE))
+final84<-all%>%filter(!is.na(highspec),!is.na(age),age>=40,!is.na(vitd),!non_nmsc,eligstat==1,permth_exm>0) # MEC-based follow-up, matching Methods
+retain107<-all%>%filter(!is.na(highspec),!is.na(age),age>=40,!is.na(vitd),eligstat==1,permth_exm>0) # MEC-based follow-up, matching Methods
+
+# Cohort flow counts (reproduces Figure 1)
+flow_med <- !is.na(all$highspec)
+flow_age <- flow_med & !is.na(all$age) & all$age >= 40
+flow_vitd <- flow_age & !is.na(all$vitd)
+stopifnot(sum(flow_vitd & is.na(all$non_nmsc)) == 0)
+flow_cancer <- flow_vitd & !all$non_nmsc
+flow_ndi <- flow_cancer & !is.na(all$eligstat) & all$eligstat == 1 & !is.na(all$permth_exm) & all$permth_exm > 0
+stopifnot(sum(flow_ndi) == nrow(final84))
+cohort_flow <- data.frame(
+  step=c('Medication-identified','Age <40 years excluded','Missing baseline 25(OH)D excluded',
+         'Malignancy other than NMSC excluded','NDI ineligible or follow-up <=0 excluded',
+         'Final analytic cohort'),
+  n=c(sum(flow_med),sum(flow_med & !flow_age),sum(flow_age & !flow_vitd),
+      sum(flow_vitd & !flow_cancer),sum(flow_cancer & !flow_ndi),sum(flow_ndi))
+)
+write.csv(cohort_flow,file.path(out_dir,'cohort_flow.csv'),row.names=FALSE)
+print(cohort_flow,row.names=FALSE)
+write.csv(all,file.path(out_dir,'all_analysis_vars.csv'),row.names=FALSE)
+write.csv(final84,file.path(out_dir,'analysis84.csv'),row.names=FALSE)
+write.csv(retain107,file.path(out_dir,'retain107.csv'),row.names=FALSE)
+cat('all',nrow(all),'final84',nrow(final84),'retain107',nrow(retain107),'\n')
+# descriptive checks
+cat('Age mean/sd',mean(final84$age),sd(final84$age),'\n'); cat('Female',sum(final84$sex==2),round(100*mean(final84$sex==2),1),'\n')
+print(table(final84$race)/nrow(final84)*100); cat('Educ table\n'); print(table(final84$educ,useNA='ifany'))
+cat('PIR',mean(final84$pir,na.rm=T),sd(final84$pir,na.rm=T),'missing',sum(is.na(final84$pir)),'\n')
+cat('BMI',mean(final84$bmi,na.rm=T),sd(final84$bmi,na.rm=T),'missing',sum(is.na(final84$bmi)),'\n')
+cat('PA',mean(final84$pa,na.rm=T),sd(final84$pa,na.rm=T),'missing',sum(is.na(final84$pa)),'\n')
+cat('vdsupp',table(final84$vdsupp,useNA='ifany'),'\n')
+cat('eGFR',mean(final84$egfr,na.rm=T),sd(final84$egfr,na.rm=T),'missing',sum(is.na(final84$egfr)),'\n')
+cat('Comorb:',sum(final84$hypertension,na.rm=T),sum(final84$diabetes,na.rm=T),sum(final84$chd,na.rm=T),sum(final84$stroke,na.rm=T),sum(final84$hf,na.rm=T),' missing:',sum(is.na(final84$hypertension)),sum(is.na(final84$diabetes)),sum(is.na(final84$chd)),sum(is.na(final84$stroke)),sum(is.na(final84$hf)),'\n')
+
+#
+# ================================================================================
+# PART 2. MULTIPLE IMPUTATION, BALANCE DIAGNOSTICS, AND OUTCOME MODELS
+# Source file name: Supplementary_Code_S1_02_run_models.R
+# ================================================================================
+
+# Supplementary Code S1 (part 2): multiple imputation, overlap-weight balance diagnostics,
+# survey-weighted Cox models, and summary tables for the present analysis.
+# Run part 1 first; part 2 reads files from 'results/'.
+# R version 4.6.0; packages: survey, survival, mice, WeightIt, cobalt, nnet, pROC, dplyr, tidyr.
+
+out_dir <- 'results'
+
+suppressPackageStartupMessages({
+  library(survey); library(survival); library(mice); library(WeightIt); library(cobalt);
+  library(nnet); library(pROC); library(dplyr); library(tidyr)
+})
+options(survey.lonely.psu='adjust', stringsAsFactors=FALSE)
+set.seed(20260711)
+
+fmt_mean_sd <- function(x, digits=1) { x <- x[!is.na(x)]; sprintf(paste0('%.',digits,'f (%.',digits,'f)'), mean(x), sd(x)) }
+fmt_med_iqr <- function(x, digits=1) { x <- x[!is.na(x)]; q <- quantile(x, c(.25,.5,.75), na.rm=TRUE, names=FALSE); sprintf(paste0('%.',digits,'f (%.',digits,'f\u2013%.',digits,'f)'), q[2], q[1], q[3]) }
+fmt_n_pct <- function(x) { x <- x[!is.na(x)]; sprintf('%d (%.1f)', sum(x), 100*mean(x)) }
+smd_unw <- function(x, g) { ok <- !is.na(x) & !is.na(g); a <- x[ok & g==1]; b <- x[ok & g==0]; (mean(a)-mean(b))/sqrt((var(a)+var(b))/2) }
+wmean <- function(x,w) sum(w*x)/sum(w)
+wvar <- function(x,w){ m <- sum(w*x)/sum(w); sum(w*(x-m)^2)/sum(w) }
+pair_smd <- function(x,w,g,a,b){ ia <- g==a; ib <- g==b; (wmean(x[ia],w[ia])-wmean(x[ib],w[ib]))/sqrt((wvar(x[ia],w[ia])+wvar(x[ib],w[ib]))/2) }
+max_pair_smd <- function(x,w,g){ lv <- levels(g); pr <- combn(lv,2); max(abs(apply(pr,2,function(p) pair_smd(x,w,g,p[1],p[2])))) }
+wquant <- function(x,w,p){ o <- order(x); x <- x[o]; w <- w[o]; cw <- cumsum(w)/sum(w); x[which(cw>=p)[1]] }
+pool_rubin <- function(est_list, se_list, n_list=NULL, e_list=NULL) {
+  m <- length(est_list); E <- do.call(rbind, est_list); S <- do.call(rbind, se_list)
+  Qbar <- colMeans(E); Ubar <- colMeans(S^2); B <- apply(E, 2, var)
+  Tv <- Ubar + (1 + 1/m) * B; se <- sqrt(Tv); lam <- (1 + 1/m) * B / Tv
+  df <- ifelse(lam < 1e-12, Inf, (m - 1) / lam^2)
+  out <- data.frame(term=colnames(E), logHR=Qbar, se=se, df=df, HR=exp(Qbar), lower=exp(Qbar - qt(.975, df)*se), upper=exp(Qbar + qt(.975, df)*se), row.names=NULL)
+  if(!is.null(n_list)) out$n <- median(n_list); if(!is.null(e_list)) out$events <- median(e_list)
+  out
+}
+strat_folds <- function(y, k=5, seed=1){ set.seed(seed); f <- integer(length(y)); for(cl in unique(y)){ ii <- which(y==cl); f[ii] <- sample(rep(1:k, length.out=length(ii))) }; f }
+macro_auc <- function(y, prob){ cls <- levels(y); mean(sapply(cls, function(cl) as.numeric(pROC::auc(pROC::roc(response=as.integer(y==cl), predictor=prob[,cl], levels=c(0,1), direction='<', quiet=TRUE))))) }
+na_fun <- function(dat,time="time",event="mortstat"){ y <- Surv(dat[[time]], dat[[event]]); bh <- basehaz(coxph(y ~ 1), centered=FALSE); idx <- findInterval(dat[[time]], bh$time); ifelse(idx==0, 0, bh$hazard[pmax(idx,1)]) }
+
+## ---------------- data ----------------
+d <- read.csv(file.path(out_dir,'analysis84.csv'))
+r <- read.csv(file.path(out_dir,'retain107.csv'))
+allfull <- read.csv(file.path(out_dir,'all_analysis_vars.csv'))
+d$time <- d$permth_exm; r$time <- r$permth_exm
+allfull$time <- allfull$permth_exm
+allfull$w10 <- allfull$wt_mec/5
+allfull$domain <- with(allfull, !is.na(highspec)&!is.na(age)&age>=40&!is.na(vitd)&!non_nmsc&eligstat==1&time>0)
+allfull$domain_retain <- with(allfull, !is.na(highspec)&!is.na(age)&age>=40&!is.na(vitd)&eligstat==1&time>0)
+allfull$pa_log <- log1p(allfull$pa); allfull$supp <- as.integer(allfull$vdsupp)
+vlevels <- c('Deficient','Insufficient','Sufficient')
+d$vitd_cat <- factor(d$vitd_cat, levels=vlevels); r$vitd_cat <- factor(r$vitd_cat, levels=vlevels)
+d$sexf <- factor(d$sex); d$seasonf <- factor(d$season); d$supp <- as.integer(d$vdsupp); d$pa_log <- log1p(d$pa); d$w10 <- d$wt_mec/5
+r$sexf <- factor(r$sex); r$seasonf <- factor(r$season); r$supp <- as.integer(r$vdsupp); r$pa_log <- log1p(r$pa); r$w10 <- r$wt_mec/5
+cat('Domain counts:', sum(allfull$domain), sum(allfull$domain_retain),'\n')
+
+## ---------------- MICE primary ----------------
+d$cumhaz <- na_fun(d)
+dmi <- data.frame(age=d$age, sex=d$sex, season=d$season, race=d$race, educ=d$educ, pir=d$pir, bmi=d$bmi,
+ pa_log=d$pa_log, egfr=d$egfr, vdsupp=as.integer(d$vdsupp), hypertension=as.integer(d$hypertension),
+ diabetes=as.integer(d$diabetes), chd=as.integer(d$chd), stroke=as.integer(d$stroke), hf=as.integer(d$hf),
+ vitd_cat=as.integer(d$vitd_cat), vitd=d$vitd, mortstat=d$mortstat, time=d$time, cumhaz=d$cumhaz,
+ w10=d$w10, strata=d$strata, psu=d$psu, highspec=as.integer(d$highspec))
+meth <- make.method(dmi); meth[] <- ''; meth[c('pir','bmi','pa_log','egfr')] <- 'pmm'
+imp <- mice(dmi, m=20, maxit=20, method=meth, seed=20260711, printFlag=FALSE)
+cat('Primary MICE logged:\n'); print(imp$loggedEvents)
+
+## ---------------- MICE malignancy-retained ----------------
+r$cumhaz <- na_fun(r)
+rmi <- data.frame(age=r$age, sex=r$sex, season=r$season, race=r$race, educ=r$educ, pir=r$pir, bmi=r$bmi,
+ pa_log=r$pa_log, egfr=r$egfr, vdsupp=as.integer(r$vdsupp), hypertension=as.integer(r$hypertension),
+ diabetes=as.integer(r$diabetes), chd=as.integer(r$chd), stroke=as.integer(r$stroke), hf=as.integer(r$hf),
+ vitd_cat=as.integer(r$vitd_cat), vitd=r$vitd, mortstat=r$mortstat, time=r$time, cumhaz=r$cumhaz,
+ w10=r$w10, strata=r$strata, psu=r$psu, highspec=as.integer(r$highspec))
+rmeth <- make.method(rmi); rmeth[] <- ''; rmeth[c('pir','bmi','pa_log','egfr')] <- 'pmm'
+rimp <- mice(rmi, m=20, maxit=20, method=rmeth, seed=20260711, printFlag=FALSE)
+cat('Retain MICE logged:\n'); print(rimp$loggedEvents)
+
+## ---------------- main loop ----------------
+est <- list(); ses <- list(); nn <- list(); ee <- list()
+bal_list <- list(); ess_list <- list(); auc_mat <- NULL; ov_stats <- list()
+for(i in 1:20){
+  di <- complete(imp, i)
+  full_i <- allfull; idx2 <- match(d$SEQN, full_i$SEQN)
+  full_i$pir[idx2] <- di$pir; full_i$bmi[idx2] <- di$bmi; full_i$egfr[idx2] <- di$egfr; full_i$pa_log[idx2] <- di$pa_log
+  full_i$sex[idx2] <- di$sex; full_i$season[idx2] <- di$season
+  full_i$vitd_num <- match(full_i$vitd_cat, vlevels); full_i$vitd_num[idx2] <- di$vitd_cat
+  full_i$supp[idx2] <- di$vdsupp
+  full_i$sexf <- factor(full_i$sex); full_i$seasonf <- factor(full_i$season); full_i$vitd_cat <- factor(full_i$vitd_num, levels=1:3, labels=vlevels)
+  des <- svydesign(ids=~psu, strata=~strata, weights=~w10, data=full_i, nest=TRUE)
+  fits <- list(
+    unadjusted=tryCatch(svycoxph(Surv(time,mortstat)~vitd_cat, design=des, subset=domain==1), error=function(e) NULL),
+    age_sex=tryCatch(svycoxph(Surv(time,mortstat)~vitd_cat+age+sexf, design=des, subset=domain==1), error=function(e) NULL),
+    limited=tryCatch(svycoxph(Surv(time,mortstat)~vitd_cat+age+sexf+seasonf+egfr+supp+pa_log, design=des, subset=domain==1), error=function(e) NULL),
+    continuous=tryCatch(svycoxph(Surv(time,mortstat)~I(vitd/10)+age+sexf+seasonf+egfr+supp+pa_log, design=des, subset=domain==1), error=function(e) NULL),
+    early_death=tryCatch(svycoxph(Surv(time,mortstat)~vitd_cat+age+sexf+seasonf+egfr+supp+pa_log, design=des, subset=domain==1 & time>24), error=function(e) NULL),
+    non_supp=tryCatch(svycoxph(Surv(time,mortstat)~vitd_cat+age+sexf, design=des, subset=domain==1 & supp==0), error=function(e) NULL),
+    high_spec=tryCatch(svycoxph(Surv(time,mortstat)~vitd_cat+age+sexf, design=des, subset=domain==1 & highspec==1), error=function(e) NULL)
+  )
+  for(nm in names(fits)){
+    if(is.null(fits[[nm]])) next
+    if(is.null(est[[nm]])){ est[[nm]] <- list(); ses[[nm]] <- list(); nn[[nm]] <- c(); ee[[nm]] <- c() }
+    k <- length(est[[nm]]) + 1
+    est[[nm]][[k]] <- coef(fits[[nm]]); ses[[nm]][[k]] <- sqrt(diag(vcov(fits[[nm]]))); nn[[nm]][k] <- fits[[nm]]$n; ee[[nm]][k] <- fits[[nm]]$nevent
+  }
+  # retained malignancy
+  ri <- complete(rimp, i)
+  full_r <- allfull; idxr <- match(r$SEQN, full_r$SEQN)
+  full_r$pir[idxr] <- ri$pir; full_r$bmi[idxr] <- ri$bmi; full_r$egfr[idxr] <- ri$egfr; full_r$pa_log[idxr] <- ri$pa_log
+  full_r$sex[idxr] <- ri$sex; full_r$season[idxr] <- ri$season
+  full_r$vitd_num <- match(full_r$vitd_cat, vlevels); full_r$vitd_num[idxr] <- ri$vitd_cat
+  full_r$supp[idxr] <- ri$vdsupp
+  full_r$sexf <- factor(full_r$sex); full_r$seasonf <- factor(full_r$season); full_r$vitd_cat <- factor(full_r$vitd_num, levels=1:3, labels=vlevels)
+  des_r <- svydesign(ids=~psu, strata=~strata, weights=~w10, data=full_r, nest=TRUE)
+  fit_r <- tryCatch(svycoxph(Surv(time,mortstat)~vitd_cat+age+sexf+seasonf+egfr+supp+pa_log, design=des_r, subset=domain_retain==1), error=function(e) NULL)
+  if(!is.null(fit_r)){
+    if(is.null(est$malignancy_retained)){ est$malignancy_retained <- list(); ses$malignancy_retained <- list(); nn$malignancy_retained <- c(); ee$malignancy_retained <- c() }
+    k <- length(est$malignancy_retained)+1
+    est$malignancy_retained[[k]] <- coef(fit_r); ses$malignancy_retained[[k]] <- sqrt(diag(vcov(fit_r))); nn$malignancy_retained[k] <- fit_r$n; ee$malignancy_retained[k] <- fit_r$nevent
+  }
+  # overlap-weighted balance
+  di2 <- d
+  di2$pir <- di$pir; di2$bmi <- di$bmi; di2$egfr <- di$egfr; di2$pa_log <- di$pa_log
+  di2$sexf <- factor(di$sex); di2$seasonf <- factor(di$season); di2$supp <- as.integer(di$vdsupp); di2$vitd_cat <- factor(di$vitd_cat, levels=1:3, labels=vlevels)
+  w <- tryCatch(weightit(vitd_cat~age+sexf+seasonf+egfr+supp+pa_log, data=di2, method='glm', estimand='ATO', s.weights=di2$w10), error=function(e) NULL)
+  if(!is.null(w)){
+    W <- w$weights * di2$w10
+    ess_list[[i]] <- tapply(W, di2$vitd_cat, function(x) sum(x)^2/sum(x^2))
+    # proper SMDs manually, since binary variables are not standardized by cobalt default
+    covs <- list(age=di2$age, female=as.numeric(di2$sexf==2), season_may_oct=as.numeric(di2$seasonf==2),
+                 egfr=di2$egfr, supplement=di2$supp, pa_log=di2$pa_log)
+    bman <- data.frame(covariate=names(covs),
+                       smd_unweighted=sapply(covs, function(x) max_pair_smd(x, rep(1,nrow(di2)), di2$vitd_cat)),
+                       smd_weighted=sapply(covs, function(x) max_pair_smd(x, W, di2$vitd_cat)))
+    # cobalt KS for distributional balance
+    bks <- bal.tab(w, un=TRUE, stats=c('mean.diffs','ks'), disp=c('means','ks'))$Balance
+    bman$ks_unweighted <- bks$Max.KS.Un[match(bman$covariate, c('age','female','season_may_oct','egfr','supplement','pa_log'))]
+    # above mapping won't match cobalt names; instead use cobalt rows by order
+    bks_names <- c('age','sexf_2','seasonf_2','egfr','supp','pa_log')
+    bman$ks_unweighted <- bks$Max.KS.Un[match(bks_names, rownames(bks))]
+    bman$ks_weighted <- bks$Max.KS.Adj[match(bks_names, rownames(bks))]
+    bman$imputation <- i; bal_list[[i]] <- bman
+    # weighted group summaries using split indices (avoid tapply recycling)
+    idxg <- split(seq_len(nrow(di2)), di2$vitd_cat)
+    pa_imp <- expm1(di2$pa_log)
+    ov_stats[[i]] <- data.frame(
+      imputation=i, group=levels(di2$vitd_cat),
+      supp=sapply(idxg, function(ii) wmean(di2$supp[ii], W[ii])),
+      pa_med=sapply(idxg, function(ii) wquant(pa_imp[ii], W[ii], 0.5)),
+      pa_q1=sapply(idxg, function(ii) wquant(pa_imp[ii], W[ii], 0.25)),
+      pa_q3=sapply(idxg, function(ii) wquant(pa_imp[ii], W[ii], 0.75)),
+      pa_mean=sapply(idxg, function(ii) wmean(pa_imp[ii], W[ii])),
+      nhw=sapply(idxg, function(ii) wmean(as.numeric(di2$race[ii]==3), W[ii])),
+      nhb=sapply(idxg, function(ii) wmean(as.numeric(di2$race[ii]==4), W[ii])),
+      age=sapply(idxg, function(ii) wmean(di2$age[ii], W[ii])),
+      egfr=sapply(idxg, function(ii) wmean(di2$egfr[ii], W[ii]))
+    )
+  }
+  # 5-fold CV macro AUC, 5 repeats per imputation
+  reps <- 5; auc_rep <- c()
+  for(rp in 1:reps){
+    folds <- strat_folds(di2$vitd_cat, k=5, seed=1000*i+rp)
+    preds <- matrix(NA, nrow(di2), 3, dimnames=list(NULL, vlevels)); ok <- TRUE
+    for(k in 1:5){
+      tr <- di2[folds!=k,]; te <- di2[folds==k,]
+      fitm <- tryCatch(multinom(vitd_cat~age+sexf+seasonf+egfr+supp+pa_log, data=tr, weights=w10, trace=FALSE, maxit=1000, decay=0.1), error=function(e) NULL)
+      if(is.null(fitm)){ ok <- FALSE; break }
+      pr <- predict(fitm, newdata=te, type='probs')
+      if(is.null(dim(pr))) pr <- matrix(pr, nrow=nrow(te), ncol=3, byrow=TRUE, dimnames=list(NULL,vlevels))
+      preds[folds==k,] <- pr[,vlevels,drop=FALSE]
+    }
+    if(ok) auc_rep <- c(auc_rep, macro_auc(di2$vitd_cat, preds))
+  }
+  auc_mat <- rbind(auc_mat, data.frame(imputation=i, auc=mean(auc_rep)))
+}
+
+## ---------------- summarize ----------------
+model_res <- bind_rows(lapply(names(est), function(nm) pool_rubin(est[[nm]], ses[[nm]], nn[[nm]], ee[[nm]])), .id='model')
+write.csv(model_res, file.path(out_dir,'model_results.csv'), row.names=FALSE)
+cat('\n================ MODEL RESULTS ================\n'); print(model_res, row.names=FALSE)
+
+ball <- bind_rows(bal_list)
+bal_sum <- ball %>% group_by(covariate) %>% summarise(
+  smd_unweighted_median=median(smd_unweighted), smd_weighted_median=median(smd_weighted), smd_weighted_worst=max(smd_weighted),
+  ks_unweighted_median=median(ks_unweighted), ks_weighted_median=median(ks_weighted), ks_weighted_worst=max(ks_weighted), .groups='drop')
+write.csv(bal_sum, file.path(out_dir,'balance_summary.csv'), row.names=FALSE)
+cat('\n================ CORRECTED BALANCE SUMMARY ================\n'); print(bal_sum, row.names=FALSE)
+overall <- ball %>% group_by(imputation) %>% summarise(max_weighted=max(smd_weighted, na.rm=TRUE), .groups='drop')
+write.csv(data.frame(metric=c('median_max_weighted_abs_SMD','worst_max_weighted_abs_SMD','minimum_max_weighted_abs_SMD'),
+                     value=c(median(overall$max_weighted), max(overall$max_weighted), min(overall$max_weighted))),
+          file.path(out_dir,'overall_balance.csv'), row.names=FALSE)
+ess_mat <- do.call(rbind, ess_list); colnames(ess_mat) <- vlevels
+ess_sum <- data.frame(group=vlevels,
+                      median_ess=apply(ess_mat, 2, median),
+                      min_ess=apply(ess_mat, 2, min),
+                      max_ess=apply(ess_mat, 2, max),
+                      row.names=NULL)
+write.csv(ess_sum, file.path(out_dir,'ess_summary.csv'), row.names=FALSE)
+cat('\nESS (median [range]):\n'); for(g in vlevels) cat(g, ':', sprintf('%.1f (%.1f\u2013%.1f)', median(ess_mat[,g]), min(ess_mat[,g]), max(ess_mat[,g])), '\n')
+print(ess_sum, row.names=FALSE)
+auc_sum <- data.frame(mean_auc=mean(auc_mat$auc), min_auc=min(auc_mat$auc), max_auc=max(auc_mat$auc))
+write.csv(auc_sum, file.path(out_dir,'cv_auc_summary.csv'), row.names=FALSE)
+cat('CV macro AUC mean', sprintf('%.3f', mean(auc_mat$auc)), 'range', sprintf('%.3f\u2013%.3f', min(auc_mat$auc), max(auc_mat$auc)), '\n')
+print(auc_sum, row.names=FALSE)
+write.csv(auc_mat, file.path(out_dir,'cv_auc.csv'), row.names=FALSE)
+ov <- bind_rows(ov_stats); ov_sum <- ov %>% group_by(group) %>% summarise(
+  supp_median=median(supp), supp_min=min(supp), supp_max=max(supp),
+  pa_med_median=median(pa_med), pa_q1_median=median(pa_q1), pa_q3_median=median(pa_q3), pa_mean_median=median(pa_mean),
+  nhw_median=median(nhw), nhb_median=median(nhb), age_median=median(age), egfr_median=median(egfr), .groups='drop')
+write.csv(ov_sum, file.path(out_dir,'overlap_weighted_stats.csv'), row.names=FALSE)
+cat('\n================ OVERLAP-WEIGHTED GROUP SUMMARIES ================\n'); print(ov_sum, row.names=FALSE)
+
+## ---------------- descriptive Table 1 / Table 4 ----------------
+groups <- vlevels; tab1 <- list()
+add_mean <- function(lbl, x, digits=1){ tab1[[length(tab1)+1]] <<- c(Variable=lbl, sapply(groups, function(g) fmt_mean_sd(x[d$vitd_cat==g],digits)), Total=fmt_mean_sd(x,digits)) }
+add_med <- function(lbl, x, digits=1){ tab1[[length(tab1)+1]] <<- c(Variable=lbl, sapply(groups, function(g) fmt_med_iqr(x[d$vitd_cat==g],digits)), Total=fmt_med_iqr(x,digits)) }
+add_np <- function(lbl, x){ tab1[[length(tab1)+1]] <<- c(Variable=lbl, sapply(groups, function(g) fmt_n_pct(x[d$vitd_cat==g])), Total=fmt_n_pct(x)) }
+add_mean('Age, years', d$age, 1); add_np('Female', d$sex==2)
+add_np('Non-Hispanic White', d$race==3); add_np('Non-Hispanic Black', d$race==4); add_np('Other race/ethnicity', !(d$race %in% c(3,4)))
+add_np('Education: <high school', d$educ %in% c(1,2)); add_np('Education: high school/GED', d$educ==3); add_np('Education: some college or above', d$educ %in% c(4,5))
+add_mean('Family income-to-poverty ratio', d$pir, 2); add_mean('BMI, kg/m2', d$bmi, 1); add_mean('eGFR, mL/min/1.73 m2', d$egfr, 1)
+add_np('Vitamin D supplement use', d$vdsupp)
+add_mean('Physical activity, min/week, mean (SD)', d$pa, 0); add_med('Physical activity, min/week, median (IQR)', d$pa, 0)
+add_np('Hypertension', d$hypertension); add_np('Diabetes', d$diabetes); add_np('Coronary heart disease', d$chd); add_np('Stroke', d$stroke); add_np('Heart failure', d$hf)
+add_np('Examination season: Nov-Apr', d$season==1); add_mean('Antiparkinsonian medication classes', d$nclasses, 1); add_np('All-cause death', d$mortstat)
+tab1 <- as.data.frame(do.call(rbind, tab1), stringsAsFactors=FALSE); write.csv(tab1, file.path(out_dir,'table1_baseline_by_vitd.csv'), row.names=FALSE)
+
+g2 <- ifelse(d$highspec==1, 1, 0); tab4 <- list()
+add2_mean <- function(lbl, x, digits=1){ tab4[[length(tab4)+1]] <<- c(Variable=lbl, HighSpecificity=fmt_mean_sd(x[g2==1],digits), DAMono=fmt_mean_sd(x[g2==0],digits), SMD=sprintf('%.2f',smd_unw(x,g2))) }
+add2_med <- function(lbl, x, digits=1){ tab4[[length(tab4)+1]] <<- c(Variable=lbl, HighSpecificity=fmt_med_iqr(x[g2==1],digits), DAMono=fmt_med_iqr(x[g2==0],digits), SMD='—') }
+add2_np <- function(lbl, x){ tab4[[length(tab4)+1]] <<- c(Variable=lbl, HighSpecificity=fmt_n_pct(x[g2==1]), DAMono=fmt_n_pct(x[g2==0]), SMD=sprintf('%.2f',smd_unw(as.numeric(x),g2))) }
+add2_mean('Age, years', d$age, 1); add2_np('Female', d$sex==2); add2_np('Non-Hispanic White', d$race==3); add2_np('Non-Hispanic Black', d$race==4)
+add2_np('Education: some college or above', d$educ %in% c(4,5)); add2_mean('Family income-to-poverty ratio', d$pir, 2); add2_mean('BMI, kg/m2', d$bmi, 1); add2_mean('25(OH)D, nmol/L', d$vitd, 1)
+add2_np('Vitamin D deficiency (<50 nmol/L)', d$vitd<50); add2_mean('eGFR, mL/min/1.73 m2', d$egfr, 1); add2_np('Vitamin D supplement use', d$vdsupp)
+add2_mean('Physical activity, min/week, mean (SD)', d$pa, 0); add2_med('Physical activity, min/week, median (IQR)', d$pa, 0)
+add2_np('Hypertension', d$hypertension); add2_np('Diabetes', d$diabetes); add2_np('Coronary heart disease', d$chd); add2_np('Stroke', d$stroke); add2_np('Heart failure', d$hf)
+add2_np('Examination season: Nov-Apr', d$season==1); add2_mean('Follow-up, months', d$time, 1); add2_np('All-cause death', d$mortstat)
+tab4 <- as.data.frame(do.call(rbind, tab4), stringsAsFactors=FALSE); write.csv(tab4, file.path(out_dir,'table4_medication_group.csv'), row.names=FALSE)
+cat('\nDONE.\n')

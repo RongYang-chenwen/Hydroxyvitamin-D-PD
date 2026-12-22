@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this analysis plan or code, please cite the associated manuscript and this repository."
+type: software
+title: "Revised analysis plan and R code for: 25-Hydroxyvitamin D and Mortality in Adults Taking Medications Commonly Prescribed for Parkinson's Disease: An Exploratory NHANES Analysis"
+authors:
+  - family-names: Chen
+    given-names: Wen
+  - family-names: Sun
+    given-names: Mou
+  - family-names: Zhu
+    given-names: Chunhong
+  - family-names: Yang
+    given-names: Rong
+repository-code: "https://github.com/RongYang-chenwen/Hydroxyvitamin-D-PD"
+url: "https://github.com/RongYang-chenwen/Hydroxyvitamin-D-PD"
+license: MIT
+version: 1.0.0
+date-released: 2026-12-19
